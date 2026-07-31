@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no">
+<title>Gemini Robotics 2 — Whole Body Intelligence Visualizer</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#0a0a12;color:#c8c8d8;font-family:'Segoe UI',system-ui,sans-serif}
+#app{display:flex;flex-direction:column;height:100vh;width:100vw}
+#header{display:flex;align-items:center;justify-content:space-between;padding:8px 16px;background:linear-gradient(180deg,#12121f 0%,#0e0e18 100%);border-bottom:1px solid #1e1e30;flex-shrink:0;min-height:48px}
+#header h1{font-size:15px;font-weight:600;color:#e0e0f0;letter-spacing:.5px}
+#header h1 span{color:#00b4d8;font-weight:700}
+#hud{font-size:11px;color:#666;font-family:monospace}
+#mode-bar{display:flex;gap:4px;padding:6px 12px;background:#0a0a12;flex-shrink:0;flex-wrap:wrap}
+.mode-btn{padding:6px 14px;border:1px solid #1e1e30;border-radius:6px;background:transparent;color:#888;font-size:12px;cursor:pointer;transition:all .2s;font-family:inherit;white-space:nowrap}
+.mode-btn:hover{border-color:#333;color:#bbb}
+.mode-btn.active{background:#1a1a2e;border-color:#00b4d8;color:#00b4d8;box-shadow:0 0 8px rgba(0,180,216,.15)}
+#canvas-wrap{flex:1;position:relative;overflow:hidden;min-height:0}
+canvas{display:block;width:100%;height:100%}
+#log{height:80px;overflow-y:auto;padding:6px 12px;background:#08080f;border-top:1px solid #1a1a28;font-size:11px;font-family:monospace;color:#555;flex-shrink:0}
+#log div{padding:1px 0;border-bottom:1px solid #0e0e18}
+#log .time{color:#335}
+#log .info{color:#00b4d8}
+#log .warn{color:#e08040}
+#log .system{color:#0a0}
+#tooltip{position:absolute;pointer-events:none;background:rgba(12,12,24,.95);border:1px solid #2a2a3e;border-radius:6px;padding:8px 12px;font-size:12px;color:#ddd;z-index:10;max-width:240px;display:none;box-shadow:0 4px 12px rgba(0,0,0,.5)}
+#touch-hint{position:absolute;bottom:90px;left:50%;transform:translateX(-50%);font-size:11px;color:#333;pointer-events:none;transition:opacity 1s}
+</style>
+</head>
+<body>
+<div id="app">
+<div id="header">
+<h1>Gemini <span>Robotics 2</span> — Whole Body Intelligence</h1>
+<div id="hud">MODE: <span id="hud-mode">NEURAL BODY</span> | FPS: <span id="hud-fps">60</span></div>
+</div>
+<div id="mode-bar">
+<button class="mode-btn active" data-mode="0">🤖 神經身體</button>
+<button class="mode-btn" data-mode="1">🔀 感測融合</button>
+<button class="mode-btn" data-mode="2">📡 協調雷達</button>
+<button class="mode-btn" data-mode="3">🎯 動作模擬</button>
+</div>
+<div id="canvas-wrap">
+<canvas id="c"></canvas>
+<div id="tooltip"></div>
+<div id="touch-hint">← 橫向滑動切換模式 →</div>
+</div>
+<div id="log"></div>
+</div>
+<script>
+// Seeded PRNG
+var s=42;
+function prng(){s=(s*1664525+1013904223)>>>0;return s/4294967296}
+function prngSeed(x){s=x>>>0}
+
+var canvas=document.getElementById('c');
+var ctx=canvas.getContext('2d');
+var wrap=document.getElementById('canvas-wrap');
+var tooltip=document.getElementById('tooltip');
+var hudMode=document.getElementById('hud-fps');
+var hudEl=document.getElementById('hud-mode');
+var logEl=document.getElementById('log');
+var touchHint=document.getElementById('touch-hint');
+var currentMode=0;
+var W=0,H=0,dpr=1;
+var particles=[];
+var time=0;
+var lastFpsTime=performance.now();
+var frameCount=0;
+var fps=60;
+var touchStartX=0;
+var hoveredBodyPart=null;
+var bodyParts=[];
+var pipelineParticles=[];
+var radarData=[];
+var motionNodes=[];
+
+var COLORS={
+head:'#00b4d8',arms:'#4361ee',torso:'#7209b7',legs:'#f72585',
+hands:'#ff6d00',vision:'#00e5a0',proprio:'#ffea00',force:'#ff5252',
+thermal:'#ffd600',touch:'#7c4dff'
+};
+
+var BODY_PARTS=[
+{id:'head',label:'Head / Vision',x:.5,y:.18,r:.06,color:COLORS.head,
+desc:'Gemini vision encoder processes 512×512 RGB-D frames at 60fps. Multimodal understanding of 3D scene geometry.'},
+{id:'arms',label:'Arms / Shoulders',x:.35,y:.38,r:.05,color:COLORS.arms,
+desc:'7-DOF manipulators with force-torque feedback. Whole-body coordination enables simultaneous arm negotiation.'},
+{id:'torso',label:'Torso / Core',x:.5,y:.38,r:.07,color:COLORS.torso,
+desc:'Central whole-body reasoning engine. Processes all sensor modalities jointly, not modality-by-modality.'},
+{id:'legs',label:'Legs / Locomotion',x:.38,y:.65,r:.05,color:COLORS.legs,
+desc:'Hydraulic legs with impedance control. Terrain adaptation via visual-inertial odometry fusion.'},
+{id:'hands',label:'Hands / Manipulation',x:.65,y:.38,r:.04,color:COLORS.hands,
+desc:'Underactuated dexterous hands with tactile sensor arrays. Fine-grained force control for fragile object handling.'}
+];
+
+var SENSOR_TYPES=[
+{id:'vision',color:COLORS.vision,label:'Vision'},
+{id:'proprio',color:COLORS.proprio,label:'Proprioception'},
+{id:'force',color:COLORS.force,label:'Force Feedback'},
+{id:'thermal',color:COLORS.thermal,label:'Thermal'},
+{id:'touch',color:COLORS.touch,label:'Touch'}
+];
+
+var PIPELINE_STAGES=[
+'Raw Sensors','Multimodal Encoding','Whole-Body\nReasoning','Motion\nPlanning','Actuator\nCommands'];
+
+function resize(){
+dpr=window.devicePixelRatio||1;
+W=wrap.clientWidth;H=wrap.clientHeight;
+canvas.width=W*dpr;canvas.height=H*dpr;
+canvas.style.width=W+'px';canvas.style.height=H+'px';
+ctx.setTransform(dpr,0,0,dpr,0,0);
+initParticles();
+}
+
+function initParticles(){
+particles=[];
+pipelineParticles=[];
+motionNodes=[];
+Math.prng.seed(42);
+
+// Neural body particles
+for(var i=0;i<120;i++){
+particles.push(createNeuralParticle());
+}
+
+// Pipeline particles
+Math.prng.seed(137);
+for(var i=0;i<60;i++){
+pipelineParticles.push(createPipelineParticle());
+}
+
+// Motion nodes
+for(var i=0;i<15;i++){
+motionNodes.push({
+x:.15+Math.prng()*.7,y:.2+Math.prng()*.6,
+vx:(Math.prng()-.5)*.0005,vy:(Math.prng()-.5)*.0003,
+phase:Math.prng()*Math.PI*2,
+size:3+Math.prng()*5
+});
+}
+}
+
+function createNeuralParticle(){
+var type=SENSOR_TYPES[Math.floor(Math.prng()*SENSOR_TYPES.length)];
+return{
+sx:Math.prng(),sy:Math.prng(),
+tx:.3+Math.prng()*.4,ty:.1+Math.prng()*.8,
+type:type,
+speed:.001+Math.prng()*.002,
+progress:Math.prng(),
+size:1.5+Math.prng()*2
+};
+}
+
+function createPipelineParticle(){
+var stage=Math.floor(Math.prng()*5);
+return{
+stage:stage,
+progress:Math.prng(),
+speed:.003+Math.prng()*.005,
+type:SENSOR_TYPES[Math.floor(Math.prng()*SENSOR_TYPES.length)],
+size:1+Math.prng()*2
+};
+}
+
+function log(msg,type){
+var d=new Date();
+var t=d.toLocaleTimeString('en-US',{hour12:false});
+var div=document.createElement('div');
+div.innerHTML='<span class="time">['+t+']</span> <span class="'+(type||'')+'">'+msg+'</span>';
+logEl.appendChild(div);
+if(logEl.children.length>50)logEl.removeChild(logEl.firstChild);
+logEl.scrollTop=logEl.scrollHeight;
+}
+
+function updateHUD(){
+frameCount++;
+var now=performance.now();
+if(now-lastFpsTime>=1000){
+fps=frameCount;
+frameCount=0;lastFpsTime=now;
+document.getElementById('hud-fps').textContent=fps;
+}
+hudEl.textContent=['神經身體','感測融合','協調雷達','動作模擬'][currentMode];
+}
+
+// ─── Mode 0: Neural Body ───
+function drawNeuralBody(){
+var cx=W/2,cy=H/2;
+// Background grid
+ctx.strokeStyle='#151525';ctx.lineWidth=.5;
+for(var x=0;x<W;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke()}
+for(var y=0;y<H;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+
+// Draw connection lines between body parts
+ctx.globalAlpha=.15;
+for(var i=0;i<BODY_PARTS.length;i++){
+for(var j=i+1;j<BODY_PARTS.length;j++){
+var a=BODY_PARTS[i],b=BODY_PARTS[j];
+ctx.strokeStyle='#00b4d8';ctx.lineWidth=1;
+ctx.beginPath();
+ctx.moveTo(cx+a.x*W,cy+a.y*H);
+ctx.lineTo(cx+b.x*W,cy+b.y*H);
+ctx.stroke();
+}
+}
+ctx.globalAlpha=1;
+
+// Draw body part nodes
+var hoverDist=Infinity;
+var hoverPart=null;
+for(var i=0;i<BODY_PARTS.length;i++){
+var p=BODY_PARTS[i];
+var px=cx+p.x*W,py=cy+p.y*H;
+var pr=p.r*Math.min(W,H);
+
+// Glow
+var grad=ctx.createRadialGradient(px,py,0,px,py,pr*1.5);
+grad.addColorStop(0,p.color+'44');grad.addColorStop(1,'transparent');
+ctx.fillStyle=grad;ctx.beginPath();ctx.arc(px,py,pr*1.5,0,Math.PI*2);ctx.fill();
+
+// Node
+ctx.beginPath();ctx.arc(px,py,pr*.8,0,Math.PI*2);
+ctx.fillStyle=p.color+'cc';ctx.fill();
+ctx.strokeStyle=p.color;ctx.lineWidth=2;ctx.stroke();
+
+// Label
+ctx.fillStyle='#ddd';ctx.font='bold 11px system-ui';
+ctx.textAlign='center';ctx.fillText(p.label,px,py-pr-8);
+
+// Store screen coords for hit testing
+p.sx=px;p.sy=py;p.sr=pr;
+var dx=hoverDist===Infinity?0:mouseX-hoverDist;
+var dy=mouseY-py;
+var d=Math.sqrt(dx*dx+dy*dy);
+if(d<pr*1.2){hoverPart=p;}
+}
+
+// Update and draw neural particles
+for(var i=0;i<particles.length;i++){
+var p=particles[i];
+p.progress+=p.speed;
+if(p.progress>1)p.progress-=1;
+
+var sx=cx+p.sx*W,sy=cy+p.sy*H;
+var tx=cx+p.tx*W,ty=cy+p.ty*H;
+var px=sx+(tx-sx)*p.progress;
+var py=sy+(ty-sy)*p.progress;
+
+// Trail
+ctx.globalAlpha=.3;
+ctx.fillStyle=p.type.color;
+ctx.beginPath();ctx.arc(px,py,p.size,0,Math.PI*2);ctx.fill();
+
+// Head
+ctx.globalAlpha=1;
+ctx.fillStyle=p.type.color;
+ctx.beginPath();ctx.arc(px,py,p.size*1.5,0,Math.PI*2);ctx.fill();
+
+// Connection line back to source
+ctx.globalAlpha=.1;ctx.strokeStyle=p.type.color;ctx.lineWidth=.5;
+ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(px,py);ctx.stroke();
+ctx.globalAlpha=1;
+}
+
+// Hovered part detail
+if(hoverPart){
+hoveredBodyPart=hoverPart;
+tooltip.style.display='block';
+tooltip.style.left=(hoverPart.sx+30)+'px';
+tooltip.style.top=(hoverPart.sy-20)+'px';
+tooltip.innerHTML='<b style="color:'+hoverPart.color+'">'+hoverPart.label+'</b><br>'+hoverPart.desc;
+
+// Highlight ring
+ctx.strokeStyle=hoverPart.color;ctx.lineWidth=3;ctx.globalAlpha=.5+Math.sin(time*5)*.3;
+ctx.beginPath();ctx.arc(hoverPart.sx,hoverPart.sy,hoverPart.sr*1.5,0,Math.PI*2);ctx.stroke();
+ctx.globalAlpha=1;
+} else {
+hoveredBodyPart=null;
+tooltip.style.display='none';
+}
+}
+
+// ─── Mode 1: Sensor Fusion Pipeline ───
+function drawSensorPipeline(){
+var cx=W/2;
+var stageW=W/6;
+var startY=H*.1;
+var endY=H*.85;
+var stageH=endY-startY;
+
+// Stage backgrounds
+for(var i=0;i<5;i++){
+var sx=stageW*(i+1)-stageW*.35;
+var sw=stageW*.7;
+ctx.fillStyle=i%2===0?'#0e0e1a':'#111122';
+ctx.fillRect(sx,startY,sw,stageH);
+ctx.strokeStyle='#1e1e30';ctx.lineWidth=1;
+ctx.strokeRect(sx,startY,sw,stageH);
+
+// Stage label
+ctx.fillStyle='#888';ctx.font='bold 11px system-ui';
+ctx.textAlign='center';
+var lines=PIPELINE_STAGES[i].split('\n');
+for(var j=0;j<lines.length;j++){
+ctx.fillText(lines[j],sx+sw/2,startY+20+j*16);
+}
+
+// Arrow between stages
+if(i<4){
+var ax=sx+sw;
+ctx.fillStyle='#333';ctx.font='20px sans-serif';
+ctx.fillText('→',ax+5,startY+stageH/2+7);
+}
+}
+
+// Pipeline particles flowing through stages
+for(var i=0;i<pipelineParticles.length;i++){
+var p=pipelineParticles[i];
+p.progress+=p.speed;
+if(p.progress>1){p.progress-=1;p.stage=Math.floor(Math.random()*5)}
+if(p.stage<0)p.stage=0;if(p.stage>4)p.stage=4;
+
+var stageLeft=stageW*(p.stage+1)-stageW*.35;
+var stageWidth=stageW*.7;
+var stageCenter=stageLeft+stageWidth/2;
+var yPos=startY+stageH*(.1+Math.random()*.8);
+
+// Particle at current position within stage
+var localProgress=p.progress;
+var px=stageLeft+stageWidth*localProgress;
+var py=startY+stageH*.15+stageH*.7*(p.stage/4)+Math.sin(time*3+i)*5;
+
+// Trail
+ctx.globalAlpha=.4;ctx.fillStyle=p.type.color;
+ctx.beginPath();ctx.arc(px,py,p.size*1.5,0,Math.PI*2);ctx.fill();
+
+// Head
+ctx.globalAlpha=1;ctx.fillStyle=p.type.color;
+ctx.beginPath();ctx.arc(px,py,p.size*2,0,Math.PI*2);ctx.fill();
+ctx.globalAlpha=.15;
+}
+
+// Processing stats overlay
+ctx.fillStyle='#1a1a2e';ctx.fillRect(W-200,10,190,140);
+ctx.strokeStyle='#2a2a3e';ctx.lineWidth=1;ctx.strokeRect(W-200,10,190,140);
+ctx.fillStyle='#aaa';ctx.font='bold 11px monospace';
+ctx.textAlign='left';
+ctx.fillText('PIPELINE STATS',W-190,30);
+ctx.font='10px monospace';
+var stats=[
+'Throughput: '+Math.floor(980+Math.sin(time)*50)+' fps',
+'Latency: '+Math.floor(12+Math.sin(time*2)*3)+'ms',
+'Fusion: Joint attention',
+'Active sensors: 5/5',
+'Modalities: '+SENSOR_TYPES.map(function(s){return s.label}).join(', ')
+];
+for(var i=0;i<stats.length;i++){
+ctx.fillStyle='#777';ctx.fillText(stats[i],W-190,50+i*18);
+}
+}
+
+// ─── Mode 2: Coordination Radar ───
+function drawCoordinationRadar(){
+var cx=W/2,cy=H/2;
+var radius=Math.min(W,H)*.35;
+var axes=6;
+var labels=['Vision','Locomotion','Manipulation',
+'Balance','Force Ctrl','Spatial Aware'];
+
+// Draw radar axes
+ctx.save();
+ctx.translate(cx,cy);
+
+for(var i=0;i<axes;i++){
+var angle=Math.PI*2*i/axes-Math.PI/2;
+ctx.strokeStyle='#1e1e30';ctx.lineWidth=1;
+ctx.beginPath();ctx.moveTo(0,0);
+ctx.lineTo(Math.cos(angle)*radius,Math.sin(angle)*radius);
+ctx.stroke();
+
+// Grid rings
+for(var g=1;g<=5;g++){
+ctx.strokeStyle='#151525';ctx.lineWidth=.5;
+ctx.beginPath();
+for(var r=0;r<=axes;r++){
+var ra=Math.PI*2*r/axes-Math.PI/2;
+var rr=radius*g/5;
+if(r===0)ctx.moveTo(Math.cos(ra)*rr,Math.sin(ra)*rr);
+else ctx.lineTo(Math.cos(ra)*rr,Math.sin(ra)*rr);
+}
+ctx.closePath();ctx.stroke();
+}
+}
+
+// Radar labels
+ctx.font='11px system-ui';ctx.fillStyle='#666';ctx.textAlign='center';
+for(var i=0;i<axes;i++){
+var angle=Math.PI*2*i/axes-Math.PI/2;
+ctx.fillText(labels[i],Math.cos(angle)*(radius+25),Math.sin(angle)*(radius+25));
+}
+
+// Draw Gemini 2 polygon (whole-body)
+ctx.beginPath();
+for(var i=0;i<axes;i++){
+var angle=Math.PI*2*i/axes-Math.PI/2;
+var val=.6+Math.sin(time*.5+i*.7)*.15+.1*Math.sin(i*2.3);
+var r=radius*val;
+var x=Math.cos(angle)*r;
+var y=Math.sin(angle)*r;
+if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+}
+ctx.closePath();
+ctx.fillStyle='rgba(0,180,216,.2)';ctx.fill();
+ctx.strokeStyle='#00b4d8';ctx.lineWidth=2;ctx.stroke();
+
+// Draw modular approach polygon
+ctx.beginPath();
+for(var i=0;i<axes;i++){
+var angle=Math.PI*2*i/axes-Math.PI/2;
+var val=.45+Math.sin(time*.3+i*1.1)*.1+.05*Math.sin(i*1.7);
+var r=radius*val;
+var x=Math.cos(angle)*r;
+var y=Math.sin(angle)*r;
+if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+}
+ctx.closePath();
+ctx.fillStyle='rgba(247,37,133,.12)';ctx.fill();
+ctx.strokeStyle='#f72585';ctx.lineWidth=1.5;ctx.setLineDash([4,4]);ctx.stroke();
+ctx.setLineDash([]);
+
+// Labels for polygons
+ctx.font='bold 11px system-ui';
+ctx.fillStyle='#00b4d8';ctx.textAlign='right';
+ctx.fillText('Gemini Robotics 2 (Whole-Body)',-radius-10,cy-radius*.3);
+ctx.fillStyle='#f72585';ctx.textAlign='left';
+ctx.fillText('Modular (Silos)',radius+10,cy-radius*.3);
+
+ctx.restore();
+
+// Score display
+ctx.fillStyle='#1a1a2e';ctx.fillRect(10,H-120,200,100);
+ctx.strokeStyle='#2a2a3e';ctx.strokeRect(10,H-120,200,100);
+ctx.fillStyle='#00b4d8';ctx.font='bold 12px monospace';
+ctx.textAlign='left';ctx.fillText('COORDINATION SCORES',20,H-100);
+ctx.font='11px monospace';
+ctx.fillStyle='#aaa';
+var scores=['Whole-body: '+Math.floor(94+Math.sin(time)*2),
+'Silo-based: '+Math.floor(72+Math.sin(time*1.3)*3)];
+for(var i=0;i<scores.length;i++){
+ctx.fillText(scores[i],20,H-80+i*18);
+}
+ctx.fillStyle='#666';
+ctx.fillText('Delta: +22 points',20,H-46);
+}
+
+// ─── Mode 3: Motion Simulation ───
+function drawMotionSimulation(){
+var cx=W/2,cy=H/2;
+
+// Background grid
+ctx.strokeStyle='#151525';ctx.lineWidth=.5;
+for(var x=0;x<W;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke()}
+for(var y=0;y<H;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+
+// Draw motion nodes
+var hoveredNode=null;
+for(var i=0;i<motionNodes.length;i++){
+var n=motionNodes[i];
+n.x+=n.vx;n.y+=n.vy;
+if(n.x<.05||n.x>.95)n.vx*=-1;
+if(n.y<.15||n.y>.85)n.vy*=-1;
+n.x=Math.max(.05,Math.min(.95,n.x));
+n.y=Math.max(.15,Math.min(.85,n.y));
+
+var px=n.x*W,py=n.y*H;
+
+// Draw connections to nearby nodes
+for(var j=i+1;j<motionNodes.length;j++){
+var m=motionNodes[j];
+var dx=px-m.x*W,dy=py-m.y*H;
+var d=Math.sqrt(dx*dx+dy*dy);
+if(d<150){
+ctx.globalAlpha=(1-d/150)*.15;
+ctx.strokeStyle='#00b4d8';ctx.lineWidth=.5;
+ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(m.x*W,m.y*H);
+ctx.stroke();
+}
+}
+
+// Node
+var pulseSize=n.size+Math.sin(time*3+n.phase)*2;
+ctx.globalAlpha=1;
+var grad=ctx.createRadialGradient(px,py,0,px,py,pulseSize*3);
+grad.addColorStop(0,'#00b4d844');grad.addColorStop(1,'transparent');
+ctx.fillStyle=grad;ctx.beginPath();ctx.arc(px,py,pulseSize*3,0,Math.PI*2);ctx.fill();
+
+ctx.beginPath();ctx.arc(px,py,pulseSize,0,Math.PI*2);
+ctx.fillStyle='#00b4d8';ctx.fill();
+}
+ctx.globalAlpha=1;
+
+// Draw motion trails
+for(var i=0;i<motionNodes.length;i++){
+var n=motionNodes[i];
+var px=n.x*W,py=n.y*H;
+ctx.globalAlpha=.1;ctx.strokeStyle='#00b4d8';ctx.lineWidth=1;
+ctx.beginPath();
+ctx.moveTo(px,py);
+ctx.lineTo(px-n.vx*W*10,py-n.vy*H*10);
+ctx.stroke();
+}
+ctx.globalAlpha=1;
+
+// Central reasoning engine
+var cex=cx,cey=cy;
+var engineR=30+Math.sin(time*2)*5;
+var egrad=ctx.createRadialGradient(cex,cey,0,cex,cey,engineR*2);
+egrad.addColorStop(0,'rgba(114,9,183,.3)');egrad.addColorStop(1,'transparent');
+ctx.fillStyle=egrad;ctx.beginPath();ctx.arc(cex,cey,engineR*2,0,Math.PI*2);ctx.fill();
+ctx.beginPath();ctx.arc(cex,cey,engineR,0,Math.PI*2);
+ctx.fillStyle='#7209b7';ctx.fill();
+ctx.strokeStyle='#a855f7';ctx.lineWidth=2;ctx.stroke();
+ctx.fillStyle='#fff';ctx.font='bold 10px system-ui';ctx.textAlign='center';
+ctx.fillText('WHOLE BODY',cex,cey-14);
+ctx.fillText('REASONING',cex,cey+2);
+
+// Force vectors from engine to nodes
+for(var i=0;i<motionNodes.length;i+=3){
+var n=motionNodes[i];
+var px=n.x*W,py=n.y*H;
+var dx=px-cex,dy=py-cey;
+var d=Math.sqrt(dx*dx+dy*dy);
+if(d>0){
+ctx.globalAlpha=.15;ctx.strokeStyle='#7209b7';ctx.lineWidth=1;
+ctx.setLineDash([3,3]);
+ctx.beginPath();ctx.moveTo(cex,cey);ctx.lineTo(px,py);ctx.stroke();
+ctx.setLineDash([]);
+
+// Arrow head
+var ax=cex+dx/d*(engineR+8);
+var ay=cey+dy/d*(engineR+8);
+ctx.beginPath();ctx.arc(ax,ay,3,0,Math.PI*2);
+ctx.fillStyle='#7209b7';ctx.fill();
+}
+}
+ctx.globalAlpha=1;
+
+// Stats overlay
+ctx.fillStyle='#1a1a2e';ctx.fillRect(10,10,220,110);
+ctx.strokeStyle='#2a2a3e';ctx.strokeRect(10,10,220,110);
+ctx.fillStyle='#aaa';ctx.font='bold 12px monospace';ctx.textAlign='left';
+ctx.fillText('MOTION PLAN',20,30);
+ctx.font='11px monospace';
+ctx.fillStyle='#00b4d8';
+ctx.fillText('Active joints: 32',20,52);
+ctx.fillText('Planning freq: 500Hz',20,72);
+ctx.fillStyle='#7209b7';
+ctx.fillText('Whole-body MPC',20,92);
+ctx.fillStyle='#666';
+ctx.fillText('Cost: '+Math.floor(0.001+Math.sin(time)*0.0001).toFixed(4),20,112);
+}
+
+// ─── Main Render Loop ───
+var mouseX=0,mouseY=0;
+canvas.addEventListener('mousemove',function(e){
+var r=canvas.getBoundingClientRect();
+mouseX=e.clientX-r.left;mouseY=e.clientY-r.top;
+});
+canvas.addEventListener('mouseleave',function(){mouseX=-1000;mouseY=-1000;});
+canvas.addEventListener('touchmove',function(e){
+e.preventDefault();
+var t=e.touches[0];
+var r=canvas.getBoundingClientRect();
+mouseX=t.clientX-r.left;mouseY=t.clientY-r.top;
+},{passive:false});
+canvas.addEventListener('touchstart',function(e){
+var t=e.touches[0];
+var r=canvas.getBoundingClientRect();
+mouseX=t.clientX-r.left;mouseY=t.clientY-r.top;
+touchStartX=mouseX;
+});
+canvas.addEventListener('touchend',function(e){
+if(Math.abs(mouseX-touchStartX)>50){
+if(mouseX<touchStartX)switchMode((currentMode+1)%4);
+else switchMode((currentMode+3)%4);
+}
+});
+
+// Mode buttons
+var modeBtns=document.querySelectorAll('.mode-btn');
+for(var i=0;i<modeBtns.length;i++){
+modeBtns[i].addEventListener('click',function(){
+switchMode(parseInt(this.dataset.mode));
+});
+}
+
+function switchMode(m){
+currentMode=m;
+for(var i=0;i<modeBtns.length;i++){
+modeBtns[i].classList.toggle('active',i===m);
+}
+log('Switched to mode: '+['NEURAL BODY','SENSOR FUSION','COORDINATION RADAR','MOTION SIMULATION'][m],'info');
+}
+
+// Keyboard nav
+document.addEventListener('keydown',function(e){
+if(e.key==='ArrowRight'||e.key==='d')switchMode((currentMode+1)%4);
+if(e.key==='ArrowLeft'||e.key==='a')switchMode((currentMode+3)%4);
+});
+
+function render(){
+time+=.016;
+updateHUD();
+
+ctx.clearRect(0,0,W,H);
+
+// Background gradient
+var bg=ctx.createLinearGradient(0,0,0,H);
+bg.addColorStop(0,'#0a0a14');bg.addColorStop(1,'#08080f');
+ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
+
+switch(currentMode){
+case 0:drawNeuralBody();break;
+case 1:drawSensorPipeline();break;
+case 2:drawCoordinationRadar();break;
+case 3:drawMotionSimulation();break;
+}
+
+requestAnimationFrame(render);
+}
+
+window.addEventListener('resize',resize);
+resize();
+log('Gemini Robotics 2 Whole Body Intelligence Visualizer initialized','system');
+log('Mode 0: Neural Body - Click body parts for details','info');
+log('← → arrows or swipe to switch modes','info');
+touchHint.style.opacity='0';
+render();
+</script>
+</body>
+</html>
